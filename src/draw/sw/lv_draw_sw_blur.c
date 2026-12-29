@@ -57,13 +57,17 @@ static int32_t get_rounded_edge_point(int32_t p_start, int32_t p_end, int32_t p,
 void lv_draw_sw_blur(lv_layer_t * layer, const lv_area_t * clip_area, const lv_draw_blur_dsc_t * dsc,
                      const lv_area_t * coords)
 {
-    if(dsc->blur_radius == 0) return;
+    if(dsc->blur_radius <= 0) return;
     LV_PROFILER_DRAW_BEGIN;
 
     int32_t layer_x_ofs = layer->buf_area.x1;
     int32_t layer_y_ofs = layer->buf_area.y1;
     lv_area_t clipped_coords;
-    if(!lv_area_intersect(&clipped_coords, coords, clip_area)) return;
+    if(!lv_area_intersect(&clipped_coords, coords, clip_area) ||
+       !lv_area_intersect(&clipped_coords, &clipped_coords, &layer->buf_area)) {
+        LV_PROFILER_DRAW_END;
+        return;
+    }
     lv_area_move(&clipped_coords, -layer_x_ofs, -layer_y_ofs);
 
     uint32_t blur_radius = dsc->blur_radius;
@@ -84,14 +88,21 @@ void lv_draw_sw_blur(lv_layer_t * layer, const lv_area_t * clip_area, const lv_d
         else skip_cnt = 2;
     }
 
-    /*The blurring are must be multiples of skip_cnt so the blurring is all directions
-     * blur the same pixels if some pixels are skipped*/
+    /*The blurring area must be multiples of skip_cnt so the blurring in all directions
+     *blurs the same pixels if some pixels are skipped. Guard against truncating signed
+     *division rounding negative (x2/y2 - (skip_cnt - 1)) toward zero and writing out of bounds.*/
+    if(clipped_coords.x2 < skip_cnt - 1 || clipped_coords.y2 < skip_cnt - 1) {
+        LV_PROFILER_DRAW_END;
+        return;
+    }
     clipped_coords.x1 = ((clipped_coords.x1 + (skip_cnt - 1)) / skip_cnt) * skip_cnt;
     clipped_coords.x2 = ((clipped_coords.x2 - (skip_cnt - 1)) / skip_cnt) * skip_cnt;
     clipped_coords.y1 = ((clipped_coords.y1 + (skip_cnt - 1)) / skip_cnt) * skip_cnt;
     clipped_coords.y2 = ((clipped_coords.y2 - (skip_cnt - 1)) / skip_cnt) * skip_cnt;
-    if(lv_area_get_width(&clipped_coords) < 0) return;
-    if(lv_area_get_height(&clipped_coords) < 0) return;
+    if(lv_area_get_width(&clipped_coords) <= 0 || lv_area_get_height(&clipped_coords) <= 0) {
+        LV_PROFILER_DRAW_END;
+        return;
+    }
 
     blur_radius = blur_radius / skip_cnt;
 
