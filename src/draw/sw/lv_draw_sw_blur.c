@@ -37,8 +37,13 @@ static inline uint8_t blur_1_bytes(uint32_t * sum, uint8_t px, uint32_t intensit
 static void blur_2_bytes_init(uint32_t * sum, lv_color16_t * buf, uint32_t sample_len, int32_t stride, bool swapped);
 static inline uint16_t blur_2_bytes(uint32_t * sum, uint16_t px, uint32_t intensity, bool swapped);
 
-static void blur_3_bytes_init(uint32_t * sum, volatile uint8_t * buf, uint32_t sample_len, int32_t stride);
-static inline void blur_3_bytes(uint32_t * sum, volatile uint8_t * buf, uint32_t intensity);
+static void blur_3_bytes_init(uint32_t * sum, const uint8_t * buf, uint32_t sample_len, int32_t stride);
+static void blur_3_bytes_area(lv_layer_t * layer, const lv_area_t * coords,
+                              const lv_area_t * clipped_coords,
+                              int32_t layer_x_ofs, int32_t layer_y_ofs,
+                              int32_t skip_cnt, int32_t radius,
+                              int32_t sample_len, uint32_t intensity,
+                              uint32_t px_size, int32_t stride_byte);
 
 static int32_t get_rounded_edge_point(int32_t p_start, int32_t p_end, int32_t p, int32_t r);
 
@@ -114,6 +119,13 @@ void lv_draw_sw_blur(lv_layer_t * layer, const lv_area_t * clip_area, const lv_d
     int32_t next_px_ofs_byte = px_size * skip_cnt;
     bool swapped = layer->draw_buf->header.cf == LV_COLOR_FORMAT_RGB565_SWAPPED;
 
+    if(px_size >= 3) {
+        blur_3_bytes_area(layer, coords, &clipped_coords, layer_x_ofs, layer_y_ofs,
+                          skip_cnt, radius, sample_len, intensity, px_size, stride_byte);
+        LV_PROFILER_DRAW_END;
+        return;
+    }
+
     uint32_t sum[3];
     int32_t y;
     int32_t x;
@@ -133,7 +145,6 @@ void lv_draw_sw_blur(lv_layer_t * layer, const lv_area_t * clip_area, const lv_d
         uint32_t sample_len_limited = LV_MIN((y_end - y_start) / skip_cnt + 1, sample_len);
 
         if(px_size == 1) {
-            /*Compiler optimization might mishandle it, so add volatile*/
             uint8_t * buf_column_start = lv_draw_layer_go_to_xy(layer, x, y_start);
             blur_1_bytes_init(sum, buf_column_start, sample_len_limited, stride_byte * skip_cnt);
 
@@ -182,23 +193,6 @@ void lv_draw_sw_blur(lv_layer_t * layer, const lv_area_t * clip_area, const lv_d
                 buf16_column_end -= stride_px * skip_cnt;
             }
         }
-        else if(px_size >= 3) {
-            /*Compiler optimization might mishandle it, so add volatile*/
-            volatile uint8_t * buf_column_start = lv_draw_layer_go_to_xy(layer, x, y_start);
-            blur_3_bytes_init(sum, buf_column_start, sample_len_limited, stride_byte * skip_cnt);
-
-            for(y = y_start; y <= y_end; y += skip_cnt) {
-                blur_3_bytes(sum, buf_column_start, intensity);
-                buf_column_start += stride_byte * skip_cnt;
-            }
-
-            volatile uint8_t * buf_column_end = lv_draw_layer_go_to_xy(layer, x, y_end);
-            blur_3_bytes_init(sum, buf_column_end, sample_len_limited, -stride_byte * skip_cnt);
-            for(y = y_start; y <= y_end; y += skip_cnt) {
-                blur_3_bytes(sum, buf_column_end, intensity);
-                buf_column_end -= stride_byte * skip_cnt;
-            }
-        }
     }
 
     /*Blur each line from left to right and right to left.
@@ -219,7 +213,6 @@ void lv_draw_sw_blur(lv_layer_t * layer, const lv_area_t * clip_area, const lv_d
 
 
         if(px_size == 1) {
-            /*Compiler optimization might mishandle it, so add volatile*/
             uint8_t * buf_line_start = lv_draw_layer_go_to_xy(layer, x_start, y);
 
             blur_1_bytes_init(sum, buf_line_start, sample_len_limited, px_size * skip_cnt);
@@ -312,50 +305,6 @@ void lv_draw_sw_blur(lv_layer_t * layer, const lv_area_t * clip_area, const lv_d
                 buf16_line_end -= skip_cnt;
             }
         }
-        else if(px_size >= 3) {
-            /*Compiler optimization might mishandle it, so add volatile*/
-            volatile uint8_t * buf_line_start = lv_draw_layer_go_to_xy(layer, x_start, y);
-
-            blur_3_bytes_init(sum, buf_line_start, sample_len_limited, px_size * skip_cnt);
-            for(x = x_start + skip_cnt; x <= x_end; x += skip_cnt) {
-                blur_3_bytes(sum, buf_line_start, intensity);
-                buf_line_start += next_px_ofs_byte;
-            }
-
-            volatile uint8_t * buf_line_end = lv_draw_layer_go_to_xy(layer, x_end, y);
-            blur_3_bytes_init(sum, buf_line_end, sample_len_limited, -(int32_t)px_size * skip_cnt);
-
-            for(x = x_start; x <= x_end; x += skip_cnt) {
-                blur_3_bytes(sum, buf_line_end, intensity);
-
-                /*This is the final pixel, fill the gaps in the line by just repeating the pixel (simple upscale)*/
-                if(skip_cnt == 2) {
-                    buf_line_end[px_size + 0] = buf_line_end[0];
-                    buf_line_end[px_size + 1] = buf_line_end[1];
-                    buf_line_end[px_size + 2] = buf_line_end[2];
-                }
-                else if(skip_cnt == 3) {
-                    buf_line_end[px_size + 0] = buf_line_end[0];
-                    buf_line_end[px_size + 1] = buf_line_end[1];
-                    buf_line_end[px_size + 2] = buf_line_end[2];
-                    buf_line_end[px_size * 2 + 0] = buf_line_end[0];
-                    buf_line_end[px_size * 2 + 1] = buf_line_end[1];
-                    buf_line_end[px_size * 2 + 2] = buf_line_end[2];
-                }
-
-                /*Fill the empty lines by duplicating a the finished filled lines to the gaps*/
-                if(skip_cnt > 1 && x + skip_cnt > x_end) {
-                    uint8_t * buf_copy_from = lv_draw_layer_go_to_xy(layer, x_start, y);
-                    lv_memcpy(buf_copy_from + stride_byte, buf_copy_from, line_len_byte);
-                    if(skip_cnt == 3) {
-                        lv_memcpy(buf_copy_from + stride_byte * 2, buf_copy_from, line_len_byte);
-                    }
-                }
-
-                buf_line_end -= next_px_ofs_byte;
-            }
-
-        }
     }
 
     LV_PROFILER_DRAW_END;
@@ -379,7 +328,7 @@ static void blur_1_bytes_init(uint32_t * sum, uint8_t * buf, uint32_t sample_len
     sum[0] = (sum[0] << BLUR_INTENSITY_BITS) / sample_len;
 }
 
-static void blur_3_bytes_init(uint32_t * sum, volatile uint8_t * buf, uint32_t sample_len, int32_t stride)
+static void blur_3_bytes_init(uint32_t * sum, const uint8_t * buf, uint32_t sample_len, int32_t stride)
 {
     LV_ASSERT(sample_len > 0);
     uint32_t s;
@@ -469,19 +418,288 @@ static inline uint16_t blur_2_bytes(uint32_t * sum, uint16_t px, uint32_t intens
 
 
 
-static inline void blur_3_bytes(uint32_t * sum, volatile uint8_t * buf, uint32_t intensity)
+
+static void build_intensity_inv_lut(uint32_t lut[256], uint32_t intensity)
 {
-    uint32_t intensity_inv = BLUR_INTENSITY_MAX - intensity;
-
-    sum[0] = ((sum[0] * intensity) >> BLUR_INTENSITY_BITS) + ((buf[0] * intensity_inv));
-    buf[0] = sum[0] >> BLUR_INTENSITY_BITS;
-
-    sum[1] = ((sum[1] * intensity) >> BLUR_INTENSITY_BITS) + ((buf[1] * intensity_inv));
-    buf[1] = sum[1] >> BLUR_INTENSITY_BITS;
-
-    sum[2] = ((sum[2] * intensity) >> BLUR_INTENSITY_BITS) + ((buf[2] * intensity_inv));
-    buf[2] = sum[2] >> BLUR_INTENSITY_BITS;
+    /* Compute lut[v] = v * (BLUR_INTENSITY_MAX - intensity) for v in [0, 255]
+     * without multiplies; max entry is 255 * 4096 = 1,044,480 (< 2^32). */
+    uint32_t inv = BLUR_INTENSITY_MAX - intensity;
+    uint32_t acc = 0;
+    uint32_t v;
+    for(v = 0; v < 256; v++) {
+        lut[v] = acc;
+        acc += inv;
+    }
 }
+
+static void blur_3_bytes_pass(uint8_t * buf, uint32_t count, int32_t stride,
+                              uint32_t sample_len, uint32_t intensity,
+                              const uint32_t * intensity_inv_lut)
+{
+    uint32_t sum[3];
+    blur_3_bytes_init(sum, buf, sample_len, stride);
+    uint32_t s0 = sum[0];
+    uint32_t s1 = sum[1];
+    uint32_t s2 = sum[2];
+    uint32_t i;
+    for(i = 0; i < count; i++) {
+        s0 = ((s0 * intensity) >> BLUR_INTENSITY_BITS) + intensity_inv_lut[buf[0]];
+        buf[0] = (uint8_t)(s0 >> BLUR_INTENSITY_BITS);
+        s1 = ((s1 * intensity) >> BLUR_INTENSITY_BITS) + intensity_inv_lut[buf[1]];
+        buf[1] = (uint8_t)(s1 >> BLUR_INTENSITY_BITS);
+        s2 = ((s2 * intensity) >> BLUR_INTENSITY_BITS) + intensity_inv_lut[buf[2]];
+        buf[2] = (uint8_t)(s2 >> BLUR_INTENSITY_BITS);
+        buf += stride;
+    }
+}
+
+static void blur_3_bytes_pair(uint8_t * buf0, uint8_t * buf1, uint32_t count, int32_t stride,
+                              uint32_t sample_len, uint32_t intensity,
+                              const uint32_t * intensity_inv_lut)
+{
+    uint32_t sum0[3];
+    uint32_t sum1[3];
+    blur_3_bytes_init(sum0, buf0, sample_len, stride);
+    blur_3_bytes_init(sum1, buf1, sample_len, stride);
+
+    uint32_t a0 = sum0[0], a1 = sum0[1], a2 = sum0[2];
+    uint32_t b0 = sum1[0], b1 = sum1[1], b2 = sum1[2];
+    uint32_t i;
+    for(i = 0; i < count; i++) {
+        a0 = ((a0 * intensity) >> BLUR_INTENSITY_BITS) + intensity_inv_lut[buf0[0]];
+        b0 = ((b0 * intensity) >> BLUR_INTENSITY_BITS) + intensity_inv_lut[buf1[0]];
+        buf0[0] = (uint8_t)(a0 >> BLUR_INTENSITY_BITS);
+        buf1[0] = (uint8_t)(b0 >> BLUR_INTENSITY_BITS);
+
+        a1 = ((a1 * intensity) >> BLUR_INTENSITY_BITS) + intensity_inv_lut[buf0[1]];
+        b1 = ((b1 * intensity) >> BLUR_INTENSITY_BITS) + intensity_inv_lut[buf1[1]];
+        buf0[1] = (uint8_t)(a1 >> BLUR_INTENSITY_BITS);
+        buf1[1] = (uint8_t)(b1 >> BLUR_INTENSITY_BITS);
+
+        a2 = ((a2 * intensity) >> BLUR_INTENSITY_BITS) + intensity_inv_lut[buf0[2]];
+        b2 = ((b2 * intensity) >> BLUR_INTENSITY_BITS) + intensity_inv_lut[buf1[2]];
+        buf0[2] = (uint8_t)(a2 >> BLUR_INTENSITY_BITS);
+        buf1[2] = (uint8_t)(b2 >> BLUR_INTENSITY_BITS);
+
+        buf0 += stride;
+        buf1 += stride;
+    }
+}
+
+static void blur_3_bytes_bwd_fill_pair(uint8_t * buf0, uint8_t * buf1, uint32_t count,
+                                       uint32_t px_size, int32_t skip_cnt,
+                                       uint32_t sample_len, uint32_t intensity,
+                                       const uint32_t * intensity_inv_lut)
+{
+    int32_t step = -(int32_t)px_size * skip_cnt;
+    if(skip_cnt == 1) {
+        blur_3_bytes_pair(buf0, buf1, count, step, sample_len, intensity, intensity_inv_lut);
+        return;
+    }
+
+    uint32_t sum0[3];
+    uint32_t sum1[3];
+    blur_3_bytes_init(sum0, buf0, sample_len, step);
+    blur_3_bytes_init(sum1, buf1, sample_len, step);
+
+    uint32_t a0 = sum0[0], a1 = sum0[1], a2 = sum0[2];
+    uint32_t b0 = sum1[0], b1 = sum1[1], b2 = sum1[2];
+    uint32_t i;
+    for(i = 0; i < count; i++) {
+        a0 = ((a0 * intensity) >> BLUR_INTENSITY_BITS) + intensity_inv_lut[buf0[0]];
+        b0 = ((b0 * intensity) >> BLUR_INTENSITY_BITS) + intensity_inv_lut[buf1[0]];
+        uint8_t o0a = (uint8_t)(a0 >> BLUR_INTENSITY_BITS);
+        uint8_t o0b = (uint8_t)(b0 >> BLUR_INTENSITY_BITS);
+
+        a1 = ((a1 * intensity) >> BLUR_INTENSITY_BITS) + intensity_inv_lut[buf0[1]];
+        b1 = ((b1 * intensity) >> BLUR_INTENSITY_BITS) + intensity_inv_lut[buf1[1]];
+        uint8_t o1a = (uint8_t)(a1 >> BLUR_INTENSITY_BITS);
+        uint8_t o1b = (uint8_t)(b1 >> BLUR_INTENSITY_BITS);
+
+        a2 = ((a2 * intensity) >> BLUR_INTENSITY_BITS) + intensity_inv_lut[buf0[2]];
+        b2 = ((b2 * intensity) >> BLUR_INTENSITY_BITS) + intensity_inv_lut[buf1[2]];
+        uint8_t o2a = (uint8_t)(a2 >> BLUR_INTENSITY_BITS);
+        uint8_t o2b = (uint8_t)(b2 >> BLUR_INTENSITY_BITS);
+
+        buf0[0] = o0a;
+        buf0[1] = o1a;
+        buf0[2] = o2a;
+        buf0[px_size + 0] = o0a;
+        buf0[px_size + 1] = o1a;
+        buf0[px_size + 2] = o2a;
+
+        buf1[0] = o0b;
+        buf1[1] = o1b;
+        buf1[2] = o2b;
+        buf1[px_size + 0] = o0b;
+        buf1[px_size + 1] = o1b;
+        buf1[px_size + 2] = o2b;
+
+        if(skip_cnt == 3) {
+            buf0[px_size * 2 + 0] = o0a;
+            buf0[px_size * 2 + 1] = o1a;
+            buf0[px_size * 2 + 2] = o2a;
+            buf1[px_size * 2 + 0] = o0b;
+            buf1[px_size * 2 + 1] = o1b;
+            buf1[px_size * 2 + 2] = o2b;
+        }
+
+        buf0 += step;
+        buf1 += step;
+    }
+}
+
+static void blur_3_bytes_area(lv_layer_t * layer, const lv_area_t * coords,
+                              const lv_area_t * clipped_coords,
+                              int32_t layer_x_ofs, int32_t layer_y_ofs,
+                              int32_t skip_cnt, int32_t radius,
+                              int32_t sample_len, uint32_t intensity,
+                              uint32_t px_size, int32_t stride_byte)
+{
+    int32_t next_px_ofs_byte = (int32_t)px_size * skip_cnt;
+    int32_t y_step_byte = stride_byte * skip_cnt;
+    uint32_t intensity_inv_lut[256];
+    build_intensity_inv_lut(intensity_inv_lut, intensity);
+
+    int32_t x;
+    int32_t y;
+
+    /*Blur each column top to bottom and bottom to top, pairing adjacent columns
+     *with identical vertical bounds to hide the scalar IIR multiply dependency.*/
+    for(x = clipped_coords->x1; x <= clipped_coords->x2;) {
+        int32_t cir_y = get_rounded_edge_point(coords->x1, coords->x2, layer_x_ofs + x, radius);
+        int32_t y_start = LV_CLAMP(clipped_coords->y1, coords->y1 - layer_y_ofs + cir_y, clipped_coords->y2);
+        int32_t y_end = LV_CLAMP(clipped_coords->y1, coords->y2 - layer_y_ofs - cir_y, clipped_coords->y2);
+        y_start = (y_start / skip_cnt) * skip_cnt;
+        y_end = (y_end / skip_cnt) * skip_cnt;
+
+        if(x + skip_cnt <= clipped_coords->x2) {
+            int32_t cir_y2 = get_rounded_edge_point(coords->x1, coords->x2, layer_x_ofs + x + skip_cnt, radius);
+            int32_t y_start2 = LV_CLAMP(clipped_coords->y1, coords->y1 - layer_y_ofs + cir_y2, clipped_coords->y2);
+            int32_t y_end2 = LV_CLAMP(clipped_coords->y1, coords->y2 - layer_y_ofs - cir_y2, clipped_coords->y2);
+            y_start2 = (y_start2 / skip_cnt) * skip_cnt;
+            y_end2 = (y_end2 / skip_cnt) * skip_cnt;
+
+            if(y_start <= y_end && y_start2 == y_start && y_end2 == y_end) {
+                uint32_t count = (uint32_t)((y_end - y_start) / skip_cnt + 1);
+                uint32_t sample_len_limited = LV_MIN(count, (uint32_t)sample_len);
+                uint8_t * col_start = lv_draw_layer_go_to_xy(layer, x, y_start);
+                uint8_t * col_end = lv_draw_layer_go_to_xy(layer, x, y_end);
+                blur_3_bytes_pair(col_start, col_start + next_px_ofs_byte, count, y_step_byte,
+                                  sample_len_limited, intensity, intensity_inv_lut);
+                blur_3_bytes_pair(col_end, col_end + next_px_ofs_byte, count, -y_step_byte,
+                                  sample_len_limited, intensity, intensity_inv_lut);
+                x += skip_cnt * 2;
+                continue;
+            }
+        }
+
+        if(y_start <= y_end) {
+            uint32_t count = (uint32_t)((y_end - y_start) / skip_cnt + 1);
+            uint32_t sample_len_limited = LV_MIN(count, (uint32_t)sample_len);
+            uint8_t * col_start = lv_draw_layer_go_to_xy(layer, x, y_start);
+            uint8_t * col_end = lv_draw_layer_go_to_xy(layer, x, y_end);
+            blur_3_bytes_pass(col_start, count, y_step_byte, sample_len_limited, intensity, intensity_inv_lut);
+            blur_3_bytes_pass(col_end, count, -y_step_byte, sample_len_limited, intensity, intensity_inv_lut);
+        }
+        x += skip_cnt;
+    }
+
+    /*Blur each line left to right and right to left, pairing adjacent rows
+     *with identical horizontal bounds, then fill skipped pixel and row gaps.*/
+    for(y = clipped_coords->y1; y <= clipped_coords->y2;) {
+        int32_t cir_x = get_rounded_edge_point(coords->y1, coords->y2, layer_y_ofs + y, radius);
+        int32_t x_start = LV_CLAMP(clipped_coords->x1, coords->x1 - layer_x_ofs + cir_x, clipped_coords->x2);
+        int32_t x_end = LV_CLAMP(clipped_coords->x1, coords->x2 - layer_x_ofs - cir_x, clipped_coords->x2);
+        x_start = (x_start / skip_cnt) * skip_cnt;
+        x_end = (x_end / skip_cnt) * skip_cnt;
+
+        if(y + skip_cnt <= clipped_coords->y2) {
+            int32_t cir_x2 = get_rounded_edge_point(coords->y1, coords->y2, layer_y_ofs + y + skip_cnt, radius);
+            int32_t x_start2 = LV_CLAMP(clipped_coords->x1, coords->x1 - layer_x_ofs + cir_x2, clipped_coords->x2);
+            int32_t x_end2 = LV_CLAMP(clipped_coords->x1, coords->x2 - layer_x_ofs - cir_x2, clipped_coords->x2);
+            x_start2 = (x_start2 / skip_cnt) * skip_cnt;
+            x_end2 = (x_end2 / skip_cnt) * skip_cnt;
+
+            if(x_start <= x_end && x_start2 == x_start && x_end2 == x_end) {
+                uint32_t line_len_byte = (uint32_t)(x_end - x_start + skip_cnt) * px_size;
+                uint32_t count = (uint32_t)((x_end - x_start) / skip_cnt + 1);
+                uint32_t sample_len_limited = LV_MIN(count, (uint32_t)sample_len);
+                uint8_t * row0_start = lv_draw_layer_go_to_xy(layer, x_start, y);
+                uint8_t * row1_start = row0_start + y_step_byte;
+                uint8_t * row0_end = lv_draw_layer_go_to_xy(layer, x_end, y);
+                uint8_t * row1_end = row0_end + y_step_byte;
+
+                if(count > 1) {
+                    blur_3_bytes_pair(row0_start, row1_start, count - 1, next_px_ofs_byte,
+                                      sample_len_limited, intensity, intensity_inv_lut);
+                }
+                blur_3_bytes_bwd_fill_pair(row0_end, row1_end, count, px_size, skip_cnt,
+                                           sample_len_limited, intensity, intensity_inv_lut);
+
+                if(skip_cnt > 1) {
+                    lv_memcpy(row0_start + stride_byte, row0_start, line_len_byte);
+                    lv_memcpy(row1_start + stride_byte, row1_start, line_len_byte);
+                    if(skip_cnt == 3) {
+                        lv_memcpy(row0_start + stride_byte * 2, row0_start, line_len_byte);
+                        lv_memcpy(row1_start + stride_byte * 2, row1_start, line_len_byte);
+                    }
+                }
+                y += skip_cnt * 2;
+                continue;
+            }
+        }
+
+        if(x_start <= x_end) {
+            uint32_t line_len_byte = (uint32_t)(x_end - x_start + skip_cnt) * px_size;
+            uint32_t count = (uint32_t)((x_end - x_start) / skip_cnt + 1);
+            uint32_t sample_len_limited = LV_MIN(count, (uint32_t)sample_len);
+            uint8_t * buf_line_start = lv_draw_layer_go_to_xy(layer, x_start, y);
+            if(count > 1) {
+                blur_3_bytes_pass(buf_line_start, count - 1, next_px_ofs_byte,
+                                  sample_len_limited, intensity, intensity_inv_lut);
+            }
+
+            uint8_t * buf_line_end = lv_draw_layer_go_to_xy(layer, x_end, y);
+            if(skip_cnt == 1) {
+                blur_3_bytes_pass(buf_line_end, count, -next_px_ofs_byte,
+                                  sample_len_limited, intensity, intensity_inv_lut);
+            }
+            else {
+                uint32_t sum[3];
+                blur_3_bytes_init(sum, buf_line_end, sample_len_limited, -next_px_ofs_byte);
+                uint32_t s0 = sum[0], s1 = sum[1], s2 = sum[2];
+                uint32_t i;
+                for(i = 0; i < count; i++) {
+                    s0 = ((s0 * intensity) >> BLUR_INTENSITY_BITS) + intensity_inv_lut[buf_line_end[0]];
+                    uint8_t o0 = (uint8_t)(s0 >> BLUR_INTENSITY_BITS);
+                    s1 = ((s1 * intensity) >> BLUR_INTENSITY_BITS) + intensity_inv_lut[buf_line_end[1]];
+                    uint8_t o1 = (uint8_t)(s1 >> BLUR_INTENSITY_BITS);
+                    s2 = ((s2 * intensity) >> BLUR_INTENSITY_BITS) + intensity_inv_lut[buf_line_end[2]];
+                    uint8_t o2 = (uint8_t)(s2 >> BLUR_INTENSITY_BITS);
+                    buf_line_end[0] = o0;
+                    buf_line_end[1] = o1;
+                    buf_line_end[2] = o2;
+                    buf_line_end[px_size + 0] = o0;
+                    buf_line_end[px_size + 1] = o1;
+                    buf_line_end[px_size + 2] = o2;
+                    if(skip_cnt == 3) {
+                        buf_line_end[px_size * 2 + 0] = o0;
+                        buf_line_end[px_size * 2 + 1] = o1;
+                        buf_line_end[px_size * 2 + 2] = o2;
+                    }
+                    buf_line_end -= next_px_ofs_byte;
+                }
+                lv_memcpy(buf_line_start + stride_byte, buf_line_start, line_len_byte);
+                if(skip_cnt == 3) {
+                    lv_memcpy(buf_line_start + stride_byte * 2, buf_line_start, line_len_byte);
+                }
+            }
+        }
+        y += skip_cnt;
+    }
+}
+
 
 /**
  * Get the X or Y point for a rounded edge.
